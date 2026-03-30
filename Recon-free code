@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+“””
+deep_recon.py
+─────────────────────────────────────────────────────────────────
+Fraud & Suspicious Domain Investigation Script
+Tools : theHarvester | Subfinder | Recon-ng | Maltego CLI
+APIs  : VirusTotal | URLScan.io | AbuseIPDB | WHOIS XML API
+AI    : Claude (MITRE ATT&CK risk analysis + live web search)
+Output: Timestamped .txt reports saved to ./reports/
+─────────────────────────────────────────────────────────────────
+REQUIREMENTS:
+pip install theHarvester recon-ng canari
+go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
+
+API KEYS NEEDED (free tiers available):
+ANTHROPIC_API_KEY   → https://console.anthropic.com
+VIRUSTOTAL_API_KEY  → https://www.virustotal.com/gui/join-us
+URLSCAN_API_KEY     → https://urlscan.io/user/signup
+ABUSEIPDB_API_KEY   → https://www.abuseipdb.com/register
+WHOISXML_API_KEY    → https://www.whoisxmlapi.com/
+
+─────────────────────────────────────────────────────────────────
+LEGAL DISCLAIMER:
+Only investigate domains/IPs you are authorised to examine.
+This tool performs passive recon only. Unauthorised active
+scanning may violate computer fraud laws in your jurisdiction.
+─────────────────────────────────────────────────────────────────
+“””
+
+import subprocess
+import os
+import shutil
+import argparse
+import json
+import time
+import socket
+import urllib.request
+import urllib.error
+import urllib.parse
+from datetime import datetime
+
+# ── ANSI colours ───────────────────────────────────────────────
+
+RED     = “\033[91m”
+GREEN   = “\033[92m”
+YELLOW  = “\033[93m”
+CYAN    = “\033[96m”
+MAGENTA = “\033[95m”
+RESET   = “\033[0m”
+BOLD    = “\033[1m”
+
+BANNER = f”””
+{CYAN}{BOLD}
+╔══════════════════════════════════════════════════════════════╗
+║        FRAUD RECON — Suspicious Domain Investigation         ║
+║  theHarvester | Subfinder | Recon-ng | Maltego CLI           ║
+║  VirusTotal | URLScan.io | AbuseIPDB | WHOIS History         ║
+║              + Claude AI  MITRE ATT&CK Risk Report           ║
+╚══════════════════════════════════════════════════════════════╝
+{RESET}”””
+
+# ── Helpers ────────────────────────────────────────────────────
+
+def log(msg, colour=RESET):
+print(f”{colour}[*] {msg}{RESET}”)
+
+def warn(msg):
+print(f”{YELLOW}[!] {msg}{RESET}”)
+
+def error(msg):
+print(f”{RED}[✗] {msg}{RESET}”)
+
+def success(msg):
+print(f”{GREEN}[✓] {msg}{RESET}”)
+
+def phase(msg):
+bar = “─” * 58
+print(f”\n{CYAN}{BOLD}{bar}\n  {msg}\n{bar}{RESET}”)
+
+def section_header(title: str) -> str:
+bar = “═” * 62
+return f”\n{bar}\n  {title}\n{bar}\n”
+
+def write_report(path: str, content: str):
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, “w”, encoding=“utf-8”) as f:
+f.write(content)
+success(f”Saved → {path}”)
+
+def check_tool(name: str) -> bool:
+found = shutil.which(name) is not None
+if found:
+success(f”{name} found in PATH”)
+else:
+warn(f”{name} NOT found — section will be skipped”)
+return found
+
+def http_get(url: str, headers: dict = None, timeout: int = 30) -> dict:
+“”“Performs HTTP GET; returns dict with ok, data, or error info.”””
+try:
+req = urllib.request.Request(url, headers=headers or {})
+with urllib.request.urlopen(req, timeout=timeout) as resp:
+raw = resp.read().decode(“utf-8”, errors=“replace”)
+try:
+return {“ok”: True, “data”: json.loads(raw)}
+except json.JSONDecodeError:
+return {“ok”: True, “data”: raw}
+except urllib.error.HTTPError as e:
+body = e.read().decode(“utf-8”, errors=“replace”)
+return {“ok”: False, “status”: e.code, “error”: e.reason, “body”: body}
+except Exception as exc:
+return {“ok”: False, “error”: str(exc)}
+
+def http_post(url: str, payload: dict, headers: dict = None, timeout: int = 60) -> dict:
+“”“Performs HTTP POST with JSON body.”””
+try:
+data = json.dumps(payload).encode(“utf-8”)
+h = {“Content-Type”: “application/json”}
+if headers:
+h.update(headers)
+req = urllib.request.Request(url, data=data, headers=h)
+with urllib.request.urlopen(req, timeout=timeout) as resp:
+raw = resp.read().decode(“utf-8”, errors=“replace”)
+try:
+return {“ok”: True, “data”: json.loads(raw)}
+except json.JSONDecodeError:
+return {“ok”: True, “data”: raw}
+except urllib.error.HTTPError as e:
+body = e.read().decode(“utf-8”, errors=“replace”)
+return {“ok”: False, “status”: e.code, “error”: e.reason, “body”: body}
+except Exception as exc:
+return {“ok”: False, “error”: str(exc)}
+
+def resolve_ip(domain: str) -> str:
+“”“DNS resolve domain to IP; returns empty string on failure.”””
+try:
+return socket.gethostbyname(domain)
+except Exception:
+return “”
+
+def run_command(cmd: list, timeout: int = 300) -> str:
+log(f”Running: {’ ’.join(cmd)}”, CYAN)
+try:
+result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+output = result.stdout
+if result.stderr:
+output += f”\n[STDERR]\n{result.stderr}”
+return output
+except subprocess.TimeoutExpired:
+return f”[ERROR] Timed out after {timeout}s”
+except FileNotFoundError:
+return f”[ERROR] Binary not found: {cmd[0]}”
+except Exception as exc:
+return f”[ERROR] {exc}”
+
+# ══════════════════════════════════════════════════════════════
+
+# PHASE 1 — OSINT TOOL RUNNERS
+
+# ══════════════════════════════════════════════════════════════
+
+def run_theharvester(target: str, sources: str, limit: int) -> str:
+output = section_header(“theHarvester — Email / Host / IP Discovery”)
+cmd = [
+“theHarvester”, “-d”, target,
+“-b”, sources, “-l”, str(limit),
+“-f”, “/tmp/theharvester_out”
+]
+output += run_command(cmd, timeout=180)
+return output
+
+def run_subfinder(target: str) -> str:
+output = section_header(“Subfinder — Passive Subdomain & IP Enumeration”)
+cmd = [
+“subfinder”, “-d”, target,
+“-silent”, “-all”, “-ip”,
+“-o”, “/tmp/subfinder_out.txt”
+]
+output += run_command(cmd, timeout=180)
+if os.path.exists(”/tmp/subfinder_out.txt”):
+with open(”/tmp/subfinder_out.txt”) as f:
+output += “\n[Subfinder Results]\n” + f.read()
+return output
+
+def run_reconng(target: str) -> str:
+output = section_header(“Recon-ng — Modular Network Intelligence”)
+rc_script = (
+f”marketplace install recon/domains-hosts/hackertarget\n”
+f”marketplace install recon/domains-vulnerabilities/ghdb\n”
+f”workspaces create fraud_recon_ws\n”
+f”db insert domains {target}\n”
+f”modules load recon/domains-hosts/hackertarget\n”
+f”run\n”
+f”modules load recon/domains-vulnerabilities/ghdb\n”
+f”run\n”
+f”show hosts\n”
+f”show vulnerabilities\n”
+f”exit”
+)
+rc_path = “/tmp/recon_ng_fraud.rc”
+with open(rc_path, “w”) as f:
+f.write(rc_script)
+output += run_command([“recon-ng”, “–no-version”, “-r”, rc_path], timeout=240)
+return output
+
+def run_maltego(target: str) -> str:
+output = section_header(“Maltego CLI (Canari) — ASN / IP Block / DNS Graph”)
+if not shutil.which(“canari”):
+output += “[SKIPPED] canari not found. Install: pip install canari\n”
+return output
+transforms = [
+(“paterva.v2.DomainToIPv4Address”, f”maltego.Domain#{target}”),
+(“paterva.v2.DomainToDNSName”,     f”maltego.Domain#{target}”),
+(“paterva.v2.IPToASN”,             f”maltego.Domain#{target}”),
+]
+for transform, entity in transforms:
+output += f”\n— {transform} —\n”
+output += run_command([“canari”, “run-transform”, transform, entity], timeout=120)
+return output
+
+# ══════════════════════════════════════════════════════════════
+
+# PHASE 2 — FRAUD INTELLIGENCE APIs
+
+# ══════════════════════════════════════════════════════════════
+
+def run_virustotal(target: str, api_key: str) -> str:
+“””
+VirusTotal — cross-references the domain AND its resolved IP against
+70+ antivirus and threat intelligence engines.
+Free tier: 4 lookups/min, 500/day.
+Docs: https://developers.virustotal.com/reference
+“””
+output = section_header(“VirusTotal — Multi-Engine Threat Intelligence”)
+
+```
+if not api_key:
+    output += "[SKIPPED] No VIRUSTOTAL_API_KEY provided.\n"
+    return output
+
+headers = {"x-apikey": api_key}
+base    = "https://www.virustotal.com/api/v3"
+
+# ── Domain report ──────────────────────────────────────────
+log("VirusTotal: querying domain...", MAGENTA)
+r = http_get(f"{base}/domains/{target}", headers=headers)
+
+if r["ok"]:
+    attr  = r["data"].get("data", {}).get("attributes", {})
+    stats = attr.get("last_analysis_stats", {})
+    rep   = attr.get("reputation", "N/A")
+    cats  = attr.get("categories", {})
+
+    output += f"Domain           : {target}\n"
+    output += f"Reputation Score : {rep}  (negative = bad)\n"
+    output += f"Malicious Engines: {stats.get('malicious', 0)}\n"
+    output += f"Suspicious       : {stats.get('suspicious', 0)}\n"
+    output += f"Harmless         : {stats.get('harmless', 0)}\n"
+    output += f"Undetected       : {stats.get('undetected', 0)}\n"
+
+    if cats:
+        output += "Categories       :\n"
+        for engine, cat in cats.items():
+            output += f"  [{engine}] {cat}\n"
+
+    mal = stats.get("malicious", 0)
+    sus = stats.get("suspicious", 0)
+    if mal > 0 or sus > 0:
+        output += f"\n⚠️  FLAGGED: {mal} malicious + {sus} suspicious engine detections\n"
+    else:
+        output += "\n✅ No malicious engine detections on domain.\n"
+
+    # Last DNS records
+    dns_recs = attr.get("last_dns_records", [])
+    if dns_recs:
+        output += "\nLast DNS Records:\n"
+        for rec in dns_recs[:10]:
+            output += f"  {rec.get('type','?')} → {rec.get('value','?')}\n"
+
+    # Last HTTPS certificate
+    cert = attr.get("last_https_certificate", {})
+    if cert:
+        subject = cert.get("subject", {})
+        issuer  = cert.get("issuer", {})
+        output += f"\nTLS Certificate  : {subject.get('CN','N/A')} (Issuer: {issuer.get('O','N/A')})\n"
+else:
+    output += f"[ERROR] Domain lookup failed: {r.get('error')} HTTP {r.get('status','')}\n"
+
+# ── IP report ──────────────────────────────────────────────
+ip = resolve_ip(target)
+if ip:
+    output += f"\n--- VirusTotal IP Report: {ip} ---\n"
+    log(f"VirusTotal: querying IP {ip}...", MAGENTA)
+    r2 = http_get(f"{base}/ip_addresses/{ip}", headers=headers)
+    if r2["ok"]:
+        attr2  = r2["data"].get("data", {}).get("attributes", {})
+        stats2 = attr2.get("last_analysis_stats", {})
+        output += f"IP               : {ip}\n"
+        output += f"ASN              : {attr2.get('asn','N/A')} ({attr2.get('as_owner','N/A')})\n"
+        output += f"Country          : {attr2.get('country','N/A')}\n"
+        output += f"Malicious Engines: {stats2.get('malicious', 0)}\n"
+        output += f"Suspicious       : {stats2.get('suspicious', 0)}\n"
+        mal2 = stats2.get("malicious", 0)
+        sus2 = stats2.get("suspicious", 0)
+        if mal2 > 0 or sus2 > 0:
+            output += f"\n⚠️  IP FLAGGED: {mal2} malicious + {sus2} suspicious detections\n"
+        else:
+            output += "\n✅ No malicious detections on IP.\n"
+    else:
+        output += f"[ERROR] IP lookup failed: {r2.get('error')}\n"
+
+return output
+```
+
+def run_urlscan(target: str, api_key: str) -> str:
+“””
+URLScan.io — submits the URL for a live behavioural scan.
+Returns: screenshot, redirect chain, technologies, verdict, contacted IPs.
+Free tier: 5,000 scans/month.
+Docs: https://urlscan.io/docs/api/
+“””
+output = section_header(“URLScan.io — Live Behavioural URL Analysis”)
+
+```
+if not api_key:
+    output += "[SKIPPED] No URLSCAN_API_KEY provided.\n"
+    return output
+
+headers      = {"API-Key": api_key, "Content-Type": "application/json"}
+url_to_scan  = target if target.startswith("http") else f"https://{target}"
+
+# Submit scan
+log("URLScan.io: submitting scan...", MAGENTA)
+sub = http_post(
+    "https://urlscan.io/api/v1/scan/",
+    payload={"url": url_to_scan, "visibility": "public", "tags": ["fraud-investigation"]},
+    headers=headers
+)
+
+if not sub["ok"]:
+    output += f"[ERROR] Scan submission failed: {sub.get('error')} HTTP {sub.get('status','')}\n"
+    output += f"Detail: {sub.get('body','')}\n"
+    return output
+
+scan_uuid = sub["data"].get("uuid", "")
+scan_url  = sub["data"].get("result", "")
+output += f"Scan submitted : {scan_url}\n"
+output += f"UUID           : {scan_uuid}\n"
+
+# Wait for scan to complete
+log("URLScan.io: waiting 25s for scan completion...", YELLOW)
+time.sleep(25)
+
+result_url = f"https://urlscan.io/api/v1/result/{scan_uuid}/"
+r = http_get(result_url, headers={"API-Key": api_key})
+
+if not r["ok"]:
+    log("URLScan.io: still processing, waiting 15 more seconds...", YELLOW)
+    time.sleep(15)
+    r = http_get(result_url, headers={"API-Key": api_key})
+
+if r["ok"]:
+    data    = r["data"]
+    verdict = data.get("verdicts", {}).get("overall", {})
+    page    = data.get("page", {})
+    lists   = data.get("lists", {})
+
+    output += f"\nFinal URL      : {page.get('url', 'N/A')}\n"
+    output += f"Resolved IP    : {page.get('ip', 'N/A')}\n"
+    output += f"Server         : {page.get('server', 'N/A')}\n"
+    output += f"HTTP Status    : {page.get('status', 'N/A')}\n"
+    output += f"Country        : {page.get('country', 'N/A')}\n"
+    output += f"ASN            : {page.get('asn', 'N/A')} — {page.get('asnname', 'N/A')}\n"
+
+    # Verdict
+    score     = verdict.get("score", 0)
+    malicious = verdict.get("malicious", False)
+    tags_v    = verdict.get("tags", [])
+    output += f"\nVerdict Score  : {score}/100\n"
+    output += f"Malicious      : {'⚠️  YES — FLAGGED' if malicious else '✅ No'}\n"
+    if tags_v:
+        output += f"Verdict Tags   : {', '.join(tags_v)}\n"
+
+    # TLS certs
+    certs = lists.get("certificates", [])
+    if certs:
+        output += f"\nTLS Certificates ({len(certs)}):\n"
+        for c in certs[:3]:
+            output += f"  {c.get('subjectName','?')} — Issuer: {c.get('issuer','?')}\n"
+
+    # Domains & IPs contacted
+    domains_c = lists.get("domains", [])
+    ips_c     = lists.get("ips", [])
+    if domains_c:
+        output += f"\nDomains Contacted ({len(domains_c)}):\n"
+        for d in domains_c[:15]:
+            output += f"  {d}\n"
+    if ips_c:
+        output += f"\nIPs Contacted ({len(ips_c)}):\n"
+        for ip in ips_c[:10]:
+            output += f"  {ip}\n"
+
+    output += f"\nScreenshot     : https://urlscan.io/screenshots/{scan_uuid}.png\n"
+    output += f"Full Report    : {scan_url}\n"
+else:
+    output += f"[ERROR] Could not retrieve scan result: {r.get('error')}\n"
+    output += "Scan may still be processing. Check URLScan.io manually.\n"
+
+return output
+```
+
+def run_abuseipdb(target: str, api_key: str) -> str:
+“””
+AbuseIPDB — community database of IPs reported for fraud, spam,
+brute force, DoS, and other malicious activity.
+Checks primary IP plus any IPs discovered by Subfinder.
+Free tier: 1,000 checks/day.
+Docs: https://www.abuseipdb.com/api.html
+“””
+output = section_header(“AbuseIPDB — Community Fraud & Abuse IP Database”)
+
+```
+if not api_key:
+    output += "[SKIPPED] No ABUSEIPDB_API_KEY provided.\n"
+    return output
+
+headers = {"Key": api_key, "Accept": "application/json"}
+
+# Build list of IPs to check
+primary_ip  = resolve_ip(target)
+ips_to_check = [primary_ip] if primary_ip else []
+
+subfinder_file = "/tmp/subfinder_out.txt"
+if os.path.exists(subfinder_file):
+    extra = set()
+    with open(subfinder_file) as f:
+        for line in f:
+            parts = line.strip().split(",")
+            if len(parts) >= 2:
+                candidate = parts[-1].strip()
+                if candidate and candidate[0].isdigit():
+                    extra.add(candidate)
+    ips_to_check.extend(list(extra)[:5])
+
+if not ips_to_check:
+    output += f"[WARN] Could not resolve {target} to an IP.\n"
+    return output
+
+for ip_addr in ips_to_check:
+    log(f"AbuseIPDB: checking {ip_addr}...", MAGENTA)
+    params = urllib.parse.urlencode({"ipAddress": ip_addr, "maxAgeInDays": "90"})
+    r = http_get(f"https://api.abuseipdb.com/api/v2/check?{params}", headers=headers)
+
+    output += f"\n--- IP: {ip_addr} ---\n"
+    if r["ok"]:
+        d = r["data"].get("data", {})
+        score      = d.get("abuseConfidenceScore", 0)
+        reports    = d.get("totalReports", 0)
+        last_rpt   = d.get("lastReportedAt", "Never")
+        country    = d.get("countryCode", "N/A")
+        isp        = d.get("isp", "N/A")
+        domain_nm  = d.get("domain", "N/A")
+        usage_type = d.get("usageType", "N/A")
+        is_tor     = d.get("isTor", False)
+        is_white   = d.get("isWhitelisted", False)
+
+        output += f"Abuse Score      : {score}/100\n"
+        output += f"Total Reports    : {reports} (last 90 days)\n"
+        output += f"Last Reported    : {last_rpt}\n"
+        output += f"Country          : {country}\n"
+        output += f"ISP              : {isp}\n"
+        output += f"Domain           : {domain_nm}\n"
+        output += f"Usage Type       : {usage_type}\n"
+        output += f"Tor Exit Node    : {'⚠️  YES' if is_tor else 'No'}\n"
+        output += f"Whitelisted      : {'Yes' if is_white else 'No'}\n"
+
+        if score >= 75:
+            output += f"\n🚨 HIGH ABUSE RISK: {score}/100 — strongly linked to malicious activity\n"
+        elif score >= 25:
+            output += f"\n⚠️  MODERATE RISK: {score}/100 — reported suspicious activity\n"
+        else:
+            output += f"\n✅ LOW RISK: {score}/100\n"
+
+        if is_tor:
+            output += "⚠️  TOR EXIT NODE — frequently used to anonymise fraud & criminal activity\n"
+    else:
+        output += f"[ERROR] {r.get('error')} HTTP {r.get('status','')}\n"
+
+return output
+```
+
+def run_whois_history(target: str, api_key: str) -> str:
+“””
+WhoisXML API — retrieves current WHOIS data, registration history,
+and DNS history for the domain.
+Newly registered domains, hidden registrants, and frequent ownership
+changes are primary fraud indicators.
+Free tier: 500 credits/month.
+Docs: https://www.whoisxmlapi.com/
+“””
+output = section_header(“WHOIS History — Domain Registration Intelligence”)
+
+```
+if not api_key:
+    output += "[SKIPPED] No WHOISXML_API_KEY provided.\n"
+    return output
+
+# ── Current WHOIS ──────────────────────────────────────────
+log("WHOIS: fetching current registration...", MAGENTA)
+params = urllib.parse.urlencode({
+    "apiKey": api_key,
+    "domainName": target,
+    "outputFormat": "JSON"
+})
+r = http_get(f"https://www.whoisxmlapi.com/whoisserver/WhoisService?{params}")
+
+if r["ok"] and isinstance(r["data"], dict):
+    rec  = r["data"].get("WhoisRecord", {})
+    reg  = rec.get("registrant", {})
+    info = rec.get("registryData", {})
+
+    created   = rec.get("createdDate", info.get("createdDate", "N/A"))
+    updated   = rec.get("updatedDate", info.get("updatedDate", "N/A"))
+    expires   = rec.get("expiresDate", info.get("expiresDate", "N/A"))
+    registrar = rec.get("registrarName", "N/A")
+    reg_name  = reg.get("name", "REDACTED / PRIVATE")
+    reg_org   = reg.get("organization", "N/A")
+    reg_cc    = reg.get("country", "N/A")
+    name_svrs = rec.get("nameServers", {}).get("hostNames", [])
+    status    = rec.get("status", "N/A")
+
+    output += f"Domain           : {target}\n"
+    output += f"Registrar        : {registrar}\n"
+    output += f"Registrant Name  : {reg_name}\n"
+    output += f"Registrant Org   : {reg_org}\n"
+    output += f"Registrant Country: {reg_cc}\n"
+    output += f"Created          : {created}\n"
+    output += f"Updated          : {updated}\n"
+    output += f"Expires          : {expires}\n"
+    output += f"Status           : {status}\n"
+
+    if name_svrs:
+        output += "Name Servers     :\n"
+        for ns in name_svrs:
+            output += f"  {ns}\n"
+
+    # ── Fraud heuristics ───────────────────────────────────
+    output += "\n[Fraud Indicators — Registration Analysis]\n"
+    flags = []
+
+    if created and created != "N/A":
+        try:
+            for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d"):
+                try:
+                    dt = datetime.strptime(created[:10], "%Y-%m-%d")
+                    break
+                except ValueError:
+                    continue
+            age_days = (datetime.utcnow() - dt).days
+            if age_days < 180:
+                flags.append(
+                    f"⚠️  NEWLY REGISTERED: {age_days} days old (<6 months) — high fraud indicator"
+                )
+            else:
+                output += (
+                    f"  Domain age: {age_days} days "
+                    f"({age_days // 365} yrs {(age_days % 365) // 30} mo)\n"
+                )
+        except Exception:
+            pass
+
+    if "REDACTED" in reg_name.upper() or "PRIVACY" in reg_name.upper():
+        flags.append("⚠️  REGISTRANT HIDDEN: Privacy protection active — common in fraud domains")
+
+    if not flags:
+        output += "  ✅ No immediate registration red flags.\n"
+    else:
+        for fl in flags:
+            output += f"  {fl}\n"
+else:
+    output += f"[ERROR] WHOIS lookup failed: {r.get('error')}\n"
+
+# ── WHOIS History ──────────────────────────────────────────
+log("WHOIS: fetching registration history...", MAGENTA)
+hist_params = urllib.parse.urlencode({
+    "apiKey": api_key,
+    "domainName": target,
+    "outputFormat": "JSON"
+})
+rh = http_get(f"https://whois-history.whoisxmlapi.com/api/v1?{hist_params}")
+
+if rh["ok"] and isinstance(rh["data"], dict):
+    records = rh["data"].get("records", [])
+    output += f"\n[WHOIS History — {len(records)} historical records]\n"
+    if len(records) > 3:
+        output += f"⚠️  FREQUENT OWNERSHIP CHANGES: {len(records)} records — possible domain flipping\n"
+    for i, rec in enumerate(records[:5], 1):
+        output += (
+            f"\n  Record #{i}\n"
+            f"    Date      : {rec.get('date','N/A')}\n"
+            f"    Registrar : {rec.get('registrarName','N/A')}\n"
+            f"    Registrant: {rec.get('registrant',{}).get('name','N/A')}\n"
+            f"    Org       : {rec.get('registrant',{}).get('organization','N/A')}\n"
+        )
+else:
+    output += f"\n[WHOIS History] {rh.get('error','Could not retrieve history')}\n"
+
+# ── DNS History ────────────────────────────────────────────
+log("WHOIS: fetching DNS history...", MAGENTA)
+dns_params = urllib.parse.urlencode({
+    "apiKey": api_key,
+    "domainName": target,
+    "outputFormat": "JSON"
+})
+rd = http_get(f"https://dns-history.whoisxmlapi.com/api/v1?{dns_params}")
+
+if rd["ok"] and isinstance(rd["data"], dict):
+    dns_records = rd["data"].get("result", [])
+    output += f"\n[DNS History — {len(dns_records)} records]\n"
+    for rec in dns_records[:8]:
+        output += (
+            f"  {rec.get('date','?')}  "
+            f"{rec.get('type','?')}  "
+            f"{rec.get('value','?')}\n"
+        )
+else:
+    output += f"\n[DNS History] {rd.get('error','Could not retrieve DNS history')}\n"
+
+return output
+```
+
+# ══════════════════════════════════════════════════════════════
+
+# PHASE 3 — CLAUDE AI ANALYSIS
+
+# ══════════════════════════════════════════════════════════════
+
+CLAUDE_API_URL = “https://api.anthropic.com/v1/messages”
+CLAUDE_MODEL   = “claude-sonnet-4-20250514”
+
+CLAUDE_SYSTEM_PROMPT = “””
+You are a senior threat intelligence analyst and fraud investigator with deep
+expertise in the MITRE ATT&CK framework, cybercrime infrastructure, and
+online fraud patterns.
+
+You will receive raw recon and fraud intelligence data about a suspicious
+domain/IP collected by theHarvester, Subfinder, Recon-ng, Maltego,
+VirusTotal, URLScan.io, AbuseIPDB, and WHOIS history tools.
+
+Produce a structured investigation report with these sections:
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+1. EXECUTIVE SUMMARY
+   3-5 sentences: plain-English verdict on whether this target is
+   fraudulent, suspicious, or clean. Be direct.
+1. KEY FINDINGS
+   Most significant indicators from each data source.
+   Highlight: malicious detections, high abuse scores, newly registered
+   domains, hidden registrants, Tor exit nodes, suspicious infrastructure.
+1. FRAUD PATTERN ANALYSIS
+   Identify what TYPE of fraud/abuse this may be:
+- Phishing / credential harvesting
+- Financial fraud / scam site
+- Malware distribution / C2 infrastructure
+- Spam / botnet node
+- Domain squatting / brand impersonation
+- Money mule infrastructure
+- Dark web affiliated
+- Unknown / insufficient data
+1. MITRE ATT&CK MAPPING
+   Map findings to relevant TTPs:
+   [TACTIC] → TechniqueID: Name
+   Example:
+   [Reconnaissance]    → T1596.001: DNS/Passive DNS
+   [Resource Dev.]     → T1583.001: Acquire Infrastructure: Domains
+   [Initial Access]    → T1566.002: Phishing: Spearphishing Link
+1. RISK SCORE & RANKING
+   ┌──────────────┬────────┬──────────────────────────────────┐
+   │ RISK LEVEL   │ SCORE  │ MEANING                          │
+   ├──────────────┼────────┼──────────────────────────────────┤
+   │ CRITICAL     │  9-10  │ Confirmed malicious activity      │
+   │ HIGH         │  7-8   │ Strong fraud indicators           │
+   │ MEDIUM       │  4-6   │ Suspicious, warrants monitoring   │
+   │ LOW          │  2-3   │ Minor concerns, likely benign     │
+   │ INFORMATIONAL│  0-1   │ No significant findings           │
+   └──────────────┴────────┴──────────────────────────────────┘
+   Format: OVERALL RISK: [LEVEL] — [SCORE]/10
+   Follow with 2-3 sentence rationale.
+1. RECOMMENDED ACTIONS
+   4-6 prioritised next steps for the investigator:
+   blocking, law enforcement escalation, further OSINT leads,
+   threat sharing (ISACs), or monitoring. Map to MITRE D3FEND where applicable.
+
+Be precise, evidence-based, and actionable.
+“””.strip()
+
+def truncate_report(text: str, max_chars: int = 30000) -> str:
+if len(text) <= max_chars:
+return text
+half = max_chars // 2
+return (
+text[:half]
++ “\n\n… [MIDDLE TRUNCATED TO FIT CONTEXT WINDOW] …\n\n”
++ text[-half:]
+)
+
+def call_claude_analysis(target: str, full_report: str, api_key: str) -> str:
+output = section_header(“Claude AI — Fraud Analysis & MITRE ATT&CK Risk Report”)
+
+```
+if not api_key:
+    output += (
+        "[SKIPPED] No ANTHROPIC_API_KEY provided.\n"
+        "Set with: export ANTHROPIC_API_KEY='sk-ant-...'\n"
+    )
+    return output
+
+log("Sending investigation data to Claude with live web search enabled...", CYAN)
+
+user_message = (
+    f"INVESTIGATION TARGET: {target}\n\n"
+    f"COLLECTED INTELLIGENCE:\n{'─'*62}\n"
+    f"{truncate_report(full_report)}\n{'─'*62}\n\n"
+    "Perform a complete fraud investigation analysis including MITRE ATT&CK "
+    "mapping and risk ranking. Use web search to check this domain/IP against "
+    "threat intelligence databases, blacklists, fraud reports, and any dark "
+    "web or criminal infrastructure mentions."
+)
+
+payload = {
+    "model": CLAUDE_MODEL,
+    "max_tokens": 4096,
+    "system": CLAUDE_SYSTEM_PROMPT,
+    "messages": [{"role": "user", "content": user_message}],
+    "tools": [
+        {
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": 10
+        }
+    ]
+}
+
+headers = {
+    "Content-Type": "application/json",
+    "x-api-key": api_key,
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "web-search-2025-03-05"
+}
+
+try:
+    data = json.dumps(payload).encode("utf-8")
+    req  = urllib.request.Request(CLAUDE_API_URL, data=data, headers=headers)
+
+    log("Waiting for Claude analysis (30–120 seconds)...", YELLOW)
+    with urllib.request.urlopen(req, timeout=240) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+
+    analysis_parts = []
+    searches_used  = []
+
+    for block in raw.get("content", []):
+        if block.get("type") == "text":
+            analysis_parts.append(block["text"])
+        elif block.get("type") == "tool_use" and block.get("name") == "web_search":
+            q = block.get("input", {}).get("query", "")
+            if q:
+                searches_used.append(q)
+
+    if searches_used:
+        output += f"[Claude ran {len(searches_used)} live threat intel searches]\n"
+        for q in searches_used:
+            output += f"  🔍 {q}\n"
+        output += "\n"
+
+    analysis_text = "\n".join(analysis_parts)
+    output += analysis_text if analysis_text else "[No analysis returned]"
+
+    usage = raw.get("usage", {})
+    if usage:
+        output += (
+            f"\n\n[Token Usage] In: {usage.get('input_tokens','?')} | "
+            f"Out: {usage.get('output_tokens','?')}"
+        )
+
+    success("Claude analysis complete.")
+
+except urllib.error.HTTPError as e:
+    body = e.read().decode("utf-8", errors="replace")
+    output += f"[HTTP ERROR {e.code}] {e.reason}\n{body}\n"
+    error(f"Claude API error {e.code}")
+except urllib.error.URLError as e:
+    output += f"[NETWORK ERROR] {e.reason}\n"
+    error(f"Network error: {e.reason}")
+except Exception as exc:
+    output += f"[ERROR] {exc}\n"
+    error(str(exc))
+
+return output
+```
+
+# ══════════════════════════════════════════════════════════════
+
+# MAIN ORCHESTRATOR
+
+# ══════════════════════════════════════════════════════════════
+
+def main():
+print(BANNER)
+
+```
+parser = argparse.ArgumentParser(
+    description="Fraud & Suspicious Domain Investigation Script"
+)
+parser.add_argument("-t", "--target", required=True,
+    help="Target domain to investigate (e.g. suspicious-site.com)")
+parser.add_argument("--sources", default="bing,google,yahoo,shodan,hunter",
+    help="theHarvester sources (default: bing,google,yahoo,shodan,hunter)")
+parser.add_argument("--limit", type=int, default=300,
+    help="theHarvester result limit (default: 300)")
+parser.add_argument("--output-dir", default="./reports",
+    help="Output directory (default: ./reports)")
+
+# API key args — all fall back to environment variables
+parser.add_argument("--api-key",       default=None, help="Anthropic API key")
+parser.add_argument("--vt-key",        default=None, help="VirusTotal API key")
+parser.add_argument("--urlscan-key",   default=None, help="URLScan.io API key")
+parser.add_argument("--abuseipdb-key", default=None, help="AbuseIPDB API key")
+parser.add_argument("--whoisxml-key",  default=None, help="WhoisXML API key")
+
+# Skip flags for modular runs
+parser.add_argument("--skip-osint",   action="store_true", help="Skip OSINT tools")
+parser.add_argument("--skip-apis",    action="store_true", help="Skip fraud API checks")
+parser.add_argument("--skip-claude",  action="store_true", help="Skip Claude AI analysis")
+
+args = parser.parse_args()
+
+target    = args.target.strip()
+timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+safe_tgt  = target.replace(".", "_").replace("/", "_").replace(":", "_")
+
+recon_file    = f"{args.output_dir}/recon_{safe_tgt}_{timestamp}.txt"
+analysis_file = f"{args.output_dir}/claude_analysis_{safe_tgt}_{timestamp}.txt"
+
+# Resolve API keys (CLI arg overrides env var)
+anthropic_key = args.api_key       or os.environ.get("ANTHROPIC_API_KEY", "")
+vt_key        = args.vt_key        or os.environ.get("VIRUSTOTAL_API_KEY", "")
+urlscan_key   = args.urlscan_key   or os.environ.get("URLSCAN_API_KEY", "")
+abuseipdb_key = args.abuseipdb_key or os.environ.get("ABUSEIPDB_API_KEY", "")
+whoisxml_key  = args.whoisxml_key  or os.environ.get("WHOISXML_API_KEY", "")
+
+# ── Pre-flight checks ──────────────────────────────────────
+phase("PRE-FLIGHT — Tool & API Key Status")
+tools = {
+    "theHarvester": check_tool("theHarvester"),
+    "subfinder":    check_tool("subfinder"),
+    "recon-ng":     check_tool("recon-ng"),
+    "canari":       check_tool("canari"),
+}
+api_status = {
+    "Anthropic (Claude)": bool(anthropic_key),
+    "VirusTotal":         bool(vt_key),
+    "URLScan.io":         bool(urlscan_key),
+    "AbuseIPDB":          bool(abuseipdb_key),
+    "WhoisXML API":       bool(whoisxml_key),
+}
+for name, present in api_status.items():
+    if present:
+        success(f"{name} API key loaded")
+    else:
+        warn(f"{name} API key missing — section will be skipped")
+
+# ── Report header ──────────────────────────────────────────
+report = []
+report.append("=" * 62)
+report.append("  FRAUD INVESTIGATION REPORT")
+report.append(f"  Target   : {target}")
+report.append(f"  Started  : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+report.append("=" * 62)
+report.append("")
+
+# ── Phase 1: OSINT Tools ───────────────────────────────────
+if not args.skip_osint:
+    phase("PHASE 1 — OSINT Tool Runners")
+
+    if tools["theHarvester"]:
+        log("Starting theHarvester...", YELLOW)
+        report.append(run_theharvester(target, args.sources, args.limit))
+    else:
+        report.append(section_header("theHarvester — SKIPPED (not installed)"))
+
+    if tools["subfinder"]:
+        log("Starting Subfinder...", YELLOW)
+        report.append(run_subfinder(target))
+    else:
+        report.append(section_header("Subfinder — SKIPPED (not installed)"))
+
+    if tools["recon-ng"]:
+        log("Starting Recon-ng...", YELLOW)
+        report.append(run_reconng(target))
+    else:
+        report.append(section_header("Recon-ng — SKIPPED (not installed)"))
+
+    log("Starting Maltego CLI...", YELLOW)
+    report.append(run_maltego(target))
+else:
+    log("OSINT tools skipped (--skip-osint).", YELLOW)
+
+# ── Phase 2: Fraud Intelligence APIs ──────────────────────
+if not args.skip_apis:
+    phase("PHASE 2 — Fraud Intelligence APIs")
+
+    log("Running VirusTotal...", YELLOW)
+    report.append(run_virustotal(target, vt_key))
+
+    log("Running URLScan.io...", YELLOW)
+    report.append(run_urlscan(target, urlscan_key))
+
+    log("Running AbuseIPDB...", YELLOW)
+    report.append(run_abuseipdb(target, abuseipdb_key))
+
+    log("Running WHOIS History...", YELLOW)
+    report.append(run_whois_history(target, whoisxml_key))
+else:
+    log("Fraud APIs skipped (--skip-apis).", YELLOW)
+
+# ── Recon footer & save ────────────────────────────────────
+report.append("\n" + "=" * 62)
+report.append(f"  Data Collection Completed : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+report.append("=" * 62)
+
+raw_report = "\n".join(report)
+write_report(recon_file, raw_report)
+
+# ── Phase 3: Claude AI Analysis ────────────────────────────
+if not args.skip_claude:
+    phase("PHASE 3 — Claude AI Fraud Analysis & MITRE Risk Ranking")
+    claude_out = call_claude_analysis(target, raw_report, anthropic_key)
+
+    analysis = [
+        "=" * 62,
+        "  CLAUDE AI FRAUD INVESTIGATION — MITRE ATT&CK RISK REPORT",
+        f"  Target    : {target}",
+        f"  Model     : {CLAUDE_MODEL}",
+        f"  Generated : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "=" * 62,
+        "",
+        claude_out,
+        "",
+        "=" * 62,
+        "  References:",
+        "  MITRE ATT&CK  → https://attack.mitre.org",
+        "  MITRE D3FEND  → https://d3fend.mitre.org",
+        "  VirusTotal    → https://www.virustotal.com",
+        "  URLScan.io    → https://urlscan.io",
+        "  AbuseIPDB     → https://www.abuseipdb.com",
+        "  WhoisXMLAPI   → https://www.whoisxmlapi.com",
+        "=" * 62,
+    ]
+    write_report(analysis_file, "\n".join(analysis))
+else:
+    log("Claude AI analysis skipped (--skip-claude).", YELLOW)
+    analysis_file = "N/A (skipped)"
+
+# ── Final summary ──────────────────────────────────────────
+print(f"""
+```
+
+{BOLD}{CYAN}
+╔══════════════════════════════════════════════════════════════╗
+║                  INVESTIGATION COMPLETE                      ║
+╠══════════════════════════════════════════════════════════════╣
+║  Raw Intel Report  → {recon_file}
+║  Claude AI Report  → {analysis_file}
+╚══════════════════════════════════════════════════════════════╝
+{RESET}”””)
+
+if **name** == “**main**”:
+main()
